@@ -1,0 +1,30 @@
+From e9b039b7d342f2d154493ca2eaecfdc71f03d9d6 Mon Sep 17 00:00:00 2001
+From: Aswin Murugan <aswin.murugan@oss.qualcomm.com>
+Date: Fri, 27 Nov 2026 17:05:49 +0530
+Subject: [PATCH] WORKAROUND: configs: qcom_shikra: disable GENI firmware
+ loading
+
+Disable QCOM_GENI_FW_LOAD on Shikra as GENI firmware loading is not
+required on this platform.
+
+Signed-off-by: Aswin Murugan <aswin.murugan@oss.qualcomm.com>
+Upstream-Status: Submitted [https://github.com/qualcomm-linux/u-boot/pull/248]
+---
+ configs/qcom_shikra_defconfig | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/configs/qcom_shikra_defconfig b/configs/qcom_shikra_defconfig
+index 3d1baf20353..c46dae37654 100644
+--- a/configs/qcom_shikra_defconfig
++++ b/configs/qcom_shikra_defconfig
+@@ -21,6 +21,7 @@ CONFIG_FASTBOOT_FLASH_BLOCK_INTERFACE_NAME="mmc"
+ CONFIG_FASTBOOT_FLASH_BLOCK_DEVICE_ID=0
+ 
+ # CONFIG_SCSI is not set
++# CONFIG_QCOM_GENI_FW_LOAD is not set
+ 
+ # Environment stored in eMMC logfs partition
+ CONFIG_ENV_IS_IN_MMC=y
+-- 
+2.43.0
+

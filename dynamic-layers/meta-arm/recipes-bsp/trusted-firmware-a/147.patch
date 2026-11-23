@@ -1,0 +1,36 @@
+From f669f2370bdcdcf4305adc1126e66c7cc8c0609d Mon Sep 17 00:00:00 2001
+From: Bharath N <bhn@qti.qualcomm.com>
+Date: Sun, 6 Dec 2026 12:39:54 +0530
+Subject: [PATCH] feat(qti/shikra): allow secure IO access to
+ TCSR_BOOT_MISC_DETECT
+
+Add TCSR_BOOT_MISC_DETECT (0x003D3000) to the shikra secure IO
+allowlist so EL3 can read and write the reboot-reason scratch register.
+
+Change-Id: I59309d058e2c05589a29b5e1907ec4946701845e
+Signed-off-by: Bharath N <bhn@qti.qualcomm.com>
+Upstream-Status: Submitted [https://github.com/qualcomm-linux/trusted-firmware-a/pull/147]
+---
+ plat/qti/bruin/shikra/inc/qti_secure_io_cfg.h | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/plat/qti/bruin/shikra/inc/qti_secure_io_cfg.h b/plat/qti/bruin/shikra/inc/qti_secure_io_cfg.h
+index 5323b112d..4717bb569 100644
+--- a/plat/qti/bruin/shikra/inc/qti_secure_io_cfg.h
++++ b/plat/qti/bruin/shikra/inc/qti_secure_io_cfg.h
+@@ -20,6 +20,7 @@
+ #define APPS_SMMU_STATS_SYNC_INV_TBU_ACK	0x0C6025DC
+ #define APPS_SMMU_SAFE_SEC_CFG			0x0C602648
+ #define APPS_SMMU_MMU2QSS_AND_SAFE_WAIT_CNTR	0x0C602670
++#define TCSR_BOOT_MISC_DETECT			0x003D3000
+ 
+ static const uintptr_t qti_secure_io_allowed_regs[] = {
+ #if DEBUG
+@@ -30,6 +31,7 @@ static const uintptr_t qti_secure_io_allowed_regs[] = {
+ 	APPS_SMMU_STATS_SYNC_INV_TBU_ACK,
+ 	APPS_SMMU_SAFE_SEC_CFG,
+ 	APPS_SMMU_MMU2QSS_AND_SAFE_WAIT_CNTR,
++	TCSR_BOOT_MISC_DETECT,
+ };
+ 
+ #endif /* QTI_SECURE_IO_CFG_H */

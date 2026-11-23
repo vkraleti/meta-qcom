@@ -1,0 +1,29 @@
+From 37cb695469a0c7549eac65ba360b502361e5a6a1 Mon Sep 17 00:00:00 2001
+From: Bibek Kumar Patro <bibek.patro@oss.qualcomm.com>
+Date: Sat, 28 Nov 2026 10:47:18 +0530
+Subject: [PATCH] arm/FFA: default config FFA to y
+
+default config FFA to y.
+
+Change-Id: I558e36de70cd9ff491a2d89179b6e2b090d67a37
+Upstream-Status: Pending
+---
+ drivers/firmware/arm_ffa/Kconfig | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/firmware/arm_ffa/Kconfig b/drivers/firmware/arm_ffa/Kconfig
+index 5e3ae5cf82e8..3ee56828b126 100644
+--- a/drivers/firmware/arm_ffa/Kconfig
++++ b/drivers/firmware/arm_ffa/Kconfig
+@@ -3,7 +3,7 @@ config ARM_FFA_TRANSPORT
+ 	tristate "Arm Firmware Framework for Armv8-A"
+ 	depends on OF
+ 	depends on ARM64
+-	default n
++	default y
+ 	help
+ 	  This Firmware Framework(FF) for Arm A-profile processors describes
+ 	  interfaces that standardize communication between the various
+-- 
+2.43.0
+
