@@ -10,10 +10,23 @@ DEPENDS += "${@bb.utils.contains('QCOM_UBOOT_SPL_FIT', '1', '', 'u-boot-qcom', d
 DEPENDS += "${@'swiv-build-utility-native' if d.getVar('QCOM_FW_SWIV_PLATFORM') else ''}"
 
 PV = "2.15.0-qcom-g5620e8fb-20261129+git"
+FILESEXTRAPATHS:prepend := "${THISDIR}/:"
 
 SRC_TAG = "tag=qcom-next-2.15+g5620e8fb-20261129"
 SRC_URI = "git://github.com/qualcomm-linux/trusted-firmware-a.git;protocol=https;name=tfa;nobranch=1;${SRC_TAG}"
 SRCREV_tfa = "d261c4ce8f8500245d164b94356b57539612750f"
+
+SRC_URI += " \
+    file://136.patch \
+    file://137.patch \
+    file://140.patch \
+    file://tfa_modem_policy_wa.patch \
+    file://145.patch \
+    file://147.patch \
+"
+
+ERROR_QA:remove = "patch-fuzz"
+TFA_DEBUG = "1"
 
 LIC_FILES_CHKSUM += "file://docs/license.rst;md5=6ed7bace7b0bc63021c6eba7b524039e"
 

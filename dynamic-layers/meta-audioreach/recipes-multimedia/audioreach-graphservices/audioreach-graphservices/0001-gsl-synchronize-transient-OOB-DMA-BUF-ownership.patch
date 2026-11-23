@@ -1,0 +1,373 @@
+From 11dd4acd92e0d3a1ddafed0d22c2113b8eaad151 Mon Sep 17 00:00:00 2001
+From: Mohit Sharma <mohis@qti.qualcomm.com>
+Date: Mon, 23 Nov 2026 11:14:03 +0530
+Subject: [PATCH] gsl: synchronize transient OOB DMA-BUF ownership
+
+Transient GRAPH_OPEN and SET_CFG payloads are populated by the CPU and consumed out-of-band by the MDSP. On non-coherent platforms, missing ownership transitions can leave the DSP observing stale payload contents.
+
+Allocate these messages from dedicated backing pages, synchronize before and after the synchronous GPR command, and skip synchronization when allocation falls back to an in-band message without a shared-memory handle. Avoid accessing the command packet after the send path releases it.
+
+Upstream-Status: Submitted [https://github.com/AudioReach/audioreach-graphservices/pull/143]
+Signed-off-by: Mohit Sharma <mohis@qti.qualcomm.com>
+---
+ ar_osal/api/ar_osal_shmem.h                | 38 ++++++++++++
+ ar_osal/src/linux/qcom/ar_osal_shmem.c     | 12 ++++
+ ar_osal/src/linux/qcom/ar_osal_shmem_db.c  | 69 ++++++++++++++++++++++
+ ar_osal/src/linux/qcom/ar_osal_shmem_dsp.h |  2 +
+ gsl/inc/gsl_shmem_mgr.h                    | 15 +++++
+ gsl/src/gsl_graph.c                        | 65 ++++++++++++++++++--
+ gsl/src/gsl_shmem_mgr.c                    | 45 ++++++++++++++
+ 7 files changed, 241 insertions(+), 5 deletions(-)
+
+diff --git a/ar_osal/api/ar_osal_shmem.h b/ar_osal/api/ar_osal_shmem.h
+index b3198d2..70e422b 100644
+--- a/ar_osal/api/ar_osal_shmem.h
++++ b/ar_osal/api/ar_osal_shmem.h
+@@ -292,6 +292,44 @@ int32_t ar_shmem_get_uid(uint64_t alloc_handle, uint64_t *uid);
+  */
+ int32_t ar_shmem_deinit(void);
+ 
++/**
++ * \brief ar_shmem_sync_for_device.
++ * Ends CPU access to a shared-memory allocation and hands cache
++ * ownership to the DSP (DMA_BUF_SYNC_END), flushing any pending CPU
++ * writes so the DSP observes them. Caller must have finished all CPU
++ * writes to the buffer before calling this, and must not touch the
++ * buffer from the CPU again until a matching ar_shmem_sync_for_cpu()
++ * call completes. Intended for transient command/calibration buffers
++ * only; persistent or asynchronous DSP-owned allocations must not use
++ * this per-command ownership transition. Caller is also responsible
++ * for ensuring the allocation's backing fd is not shared with any
++ * other concurrently-live allocation (e.g. by requesting
++ * GSL_SHMEM_DEDICATED_PAGE at the GSL layer): DMA_BUF_IOCTL_SYNC has
++ * no offset/length and always transitions ownership of the whole fd.
++ *
++ * \param[in]   info: pointer to ar_shmem_info for the allocation.
++ * \return
++ *  0 -- Success
++ *  Nonzero -- Failure
++ */
++int32_t ar_shmem_sync_for_device(ar_shmem_info *info);
++
++/**
++ * \brief ar_shmem_sync_for_cpu.
++ * Reclaims CPU access to a shared-memory allocation after the DSP has
++ * finished using it (DMA_BUF_SYNC_START), invalidating the CPU cache
++ * so any DSP writes become visible. Caller must only invoke this after
++ * the DSP has confirmed completion of the specific transient operation
++ * this allocation was used for (e.g. a synchronous command response),
++ * never while the DSP may still be reading or writing the buffer.
++ *
++ * \param[in]   info: pointer to ar_shmem_info for the allocation.
++ * \return
++ *  0 -- Success
++ *  Nonzero -- Failure
++ */
++int32_t ar_shmem_sync_for_cpu(ar_shmem_info *info);
++
+ #ifdef __cplusplus
+ }
+ #endif /*__cplusplus*/
+diff --git a/ar_osal/src/linux/qcom/ar_osal_shmem.c b/ar_osal/src/linux/qcom/ar_osal_shmem.c
+index 9bcc27b..333ebf9 100644
+--- a/ar_osal/src/linux/qcom/ar_osal_shmem.c
++++ b/ar_osal/src/linux/qcom/ar_osal_shmem.c
+@@ -75,3 +75,15 @@ int32_t ar_shmem_deinit(void)
+     int32_t rc = are_on_apps ? ar_shmem_ap_deinit() : ar_shmem_dsp_deinit();
+     return rc;
+ }
++
++int32_t ar_shmem_sync_for_device(ar_shmem_info *info)
++{
++    /* Apps-side allocations are CPU-resident; no DSP cache ownership
++     * transition is required on this path. */
++    return are_on_apps ? AR_EOK : ar_shmem_dsp_sync_for_device(info);
++}
++
++int32_t ar_shmem_sync_for_cpu(ar_shmem_info *info)
++{
++    return are_on_apps ? AR_EOK : ar_shmem_dsp_sync_for_cpu(info);
++}
+diff --git a/ar_osal/src/linux/qcom/ar_osal_shmem_db.c b/ar_osal/src/linux/qcom/ar_osal_shmem_db.c
+index 2ce5325..22d1f93 100644
+--- a/ar_osal/src/linux/qcom/ar_osal_shmem_db.c
++++ b/ar_osal/src/linux/qcom/ar_osal_shmem_db.c
+@@ -648,6 +648,75 @@ int32_t ar_shmem_dsp_free(_In_ ar_shmem_info *info)
+     return status;
+ }
+ 
++/*
++ * ar_shmem_dsp_cache_sync
++ *   Transfers cache ownership of the whole dma-buf fd backing info's
++ *   allocation. direction_flags is one of
++ *   (DMA_BUF_SYNC_START|DMA_BUF_SYNC_RW) when handing the buffer to the
++ *   DSP, or (DMA_BUF_SYNC_END|DMA_BUF_SYNC_RW) when reclaiming it for the
++ *   CPU. phase is a short literal used only for diagnostic logging.
++ *   Caller is responsible for ensuring the allocation is not sharing its
++ *   backing fd with any other concurrently-live allocation.
++ */
++static int32_t ar_shmem_dsp_cache_sync(ar_shmem_info *info, uint32_t direction_flags,
++    const char *phase)
++{
++    int32_t status = AR_EOK;
++    ar_shmem_handle_data_t *shmem_handle = NULL;
++    struct dma_buf_sync sync;
++
++    if (NULL == info || NULL == info->vaddr || 0 == info->metadata) {
++        AR_LOG_ERR(AR_OSAL_SHMEM_LOG_TAG, "%s:%s: invalid info %pK\n", __func__, phase, info);
++        return AR_EBADPARAM;
++    }
++
++    shmem_handle = (ar_shmem_handle_data_t *)(intptr_t)info->metadata;
++    if (NULL == shmem_handle || shmem_handle->heap_fd <= 0) {
++        AR_LOG_ERR(AR_OSAL_SHMEM_LOG_TAG, "%s:%s: invalid shmem_handle/fd\n", __func__, phase);
++        return AR_EBADPARAM;
++    }
++
++    AR_LOG_VERBOSE(AR_OSAL_SHMEM_LOG_TAG,
++        "%s:%s: fd(%d)|buf_size(0x%zx)|flags(0x%x)|owner_before(%s)\n",
++        __func__, phase, shmem_handle->heap_fd, info->buf_size, direction_flags,
++        shmem_handle->dma_sync_flag ? "dsp" : "cpu");
++
++    sync.flags = direction_flags;
++    status = ioctl(shmem_handle->heap_fd, DMA_BUF_IOCTL_SYNC, &sync);
++    if (status) {
++        AR_LOG_ERR(AR_OSAL_SHMEM_LOG_TAG,
++            "%s:%s: DMA_BUF_IOCTL_SYNC failed, fd(%d)|flags(0x%x)|errno:%d\n",
++            __func__, phase, shmem_handle->heap_fd, direction_flags, status);
++        return AR_EUNEXPECTED;
++    }
++
++    shmem_handle->dma_sync_flag = (direction_flags & DMA_BUF_SYNC_START) ? true : false;
++    AR_LOG_VERBOSE(AR_OSAL_SHMEM_LOG_TAG, "%s:%s: fd(%d)|owner_after(%s)|status(0)\n",
++        __func__, phase, shmem_handle->heap_fd, shmem_handle->dma_sync_flag ? "dsp" : "cpu");
++
++    return AR_EOK;
++}
++
++/*
++ * \brief ar_shmem_dsp_sync_for_device
++ *   See ar_osal_shmem.h:ar_shmem_sync_for_device for contract.
++ */
++int32_t ar_shmem_dsp_sync_for_device(ar_shmem_info *info)
++{
++    return ar_shmem_dsp_cache_sync(info, DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW,
++        "sync_for_device");
++}
++
++/*
++ * \brief ar_shmem_dsp_sync_for_cpu
++ *   See ar_osal_shmem.h:ar_shmem_sync_for_cpu for contract.
++ */
++int32_t ar_shmem_dsp_sync_for_cpu(ar_shmem_info *info)
++{
++    return ar_shmem_dsp_cache_sync(info, DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW,
++        "sync_for_cpu");
++}
++
+ /**
+  * \brief Helps map memory with SMMU an already allocated shared memory
+  * for a give sub system.
+diff --git a/ar_osal/src/linux/qcom/ar_osal_shmem_dsp.h b/ar_osal/src/linux/qcom/ar_osal_shmem_dsp.h
+index b9a40f2..ee9f573 100644
+--- a/ar_osal/src/linux/qcom/ar_osal_shmem_dsp.h
++++ b/ar_osal/src/linux/qcom/ar_osal_shmem_dsp.h
+@@ -23,3 +23,5 @@ int32_t ar_shmem_dsp_map(ar_shmem_info *info);
+ int32_t ar_shmem_dsp_unmap(ar_shmem_info *info);
+ int32_t ar_shmem_dsp_hyp_assign_phys(ar_shmem_hyp_assign_phys_info *info);
+ int32_t ar_shmem_dsp_deinit(void);
++int32_t ar_shmem_dsp_sync_for_device(ar_shmem_info *info);
++int32_t ar_shmem_dsp_sync_for_cpu(ar_shmem_info *info);
+diff --git a/gsl/inc/gsl_shmem_mgr.h b/gsl/inc/gsl_shmem_mgr.h
+index a44410a..53cfff9 100644
+--- a/gsl/inc/gsl_shmem_mgr.h
++++ b/gsl/inc/gsl_shmem_mgr.h
+@@ -75,6 +75,21 @@ int32_t gsl_shmem_get_mapped_ss_mask(
+ 
+ int32_t gsl_shmem_free(struct gsl_shmem_alloc_data *alloc_data);
+ 
++/*
++ * gsl_shmem_sync_for_device / gsl_shmem_sync_for_cpu
++ *
++ * Transfer CPU/DSP cache ownership of a transient allocation around a
++ * single command's lifetime. Only safe when the allocation is backed by
++ * its own dma-buf fd (i.e. allocated with GSL_SHMEM_DEDICATED_PAGE):
++ * DMA_BUF_IOCTL_SYNC has no offset/length and transitions ownership of
++ * the whole fd, so calling this on a block from the shared scratch bin
++ * could race with or discard an unrelated, concurrently-live sibling
++ * block's CPU writes on the same page. Callers that did not request
++ * GSL_SHMEM_DEDICATED_PAGE must not use these.
++ */
++int32_t gsl_shmem_sync_for_device(const struct gsl_shmem_alloc_data *alloc_data);
++int32_t gsl_shmem_sync_for_cpu(const struct gsl_shmem_alloc_data *alloc_data);
++
+ void gsl_shmem_signal_ssr(uint32_t master_proc_id);
+ void gsl_shmem_clear_ssr(uint32_t master_proc_id);
+ void gsl_shmem_remap_pre_alloc(uint32_t master_proc_id);
+diff --git a/gsl/src/gsl_graph.c b/gsl/src/gsl_graph.c
+index 25b0cec..a12e8aa 100644
+--- a/gsl/src/gsl_graph.c
++++ b/gsl/src/gsl_graph.c
+@@ -855,9 +855,16 @@ static int32_t gsl_graph_send_nonpersist_cal(struct gsl_graph *graph,
+ 		return rc;
+ 	}
+ 
+-	rc = gsl_msg_alloc(APM_CMD_SET_CFG, graph->src_port, GSL_GPR_DST_PORT_APM,
+-		sizeof(*cmd_header), 0, graph->proc_id, rsp_struct.buf_size, false,
+-		&gsl_msg);
++	/*
++	 * Force a dedicated backing page (not the shared scratch bin) so the
++	 * whole-fd DMA_BUF_IOCTL_SYNC below cannot race with an unrelated
++	 * sibling block's CPU writes on the same page. See
++	 * config2-manifests/06-cache-coherency-design-decision.md.
++	 */
++	rc = gsl_msg_alloc_ext(APM_CMD_SET_CFG, graph->src_port,
++		GSL_GPR_DST_PORT_APM, sizeof(*cmd_header), 0, graph->proc_id,
++		rsp_struct.buf_size, false, GSL_GET_SPF_SS_MASK(graph->proc_id),
++		GSL_SHMEM_DEDICATED_PAGE, 0, &gsl_msg);
+ 	if (rc) {
+ 		GSL_ERR("gsl msg alloc failed %d", rc);
+ 		return rc;
+@@ -877,6 +884,15 @@ static int32_t gsl_graph_send_nonpersist_cal(struct gsl_graph *graph,
+ 	cmd_header->payload_address_msw = (uint32_t)(gsl_msg.shmem.spf_addr >> 32);
+ 	cmd_header->payload_size = rsp_struct.buf_size;
+ 
++	/* In-band messages have no shared-memory handle to synchronize. */
++	rc = gsl_msg.shmem.handle ?
++		gsl_shmem_sync_for_device(&gsl_msg.shmem) : AR_EOK;
++	if (rc) {
++		GSL_ERR("sync_for_device failed %d, opcode 0x%x size 0x%x", rc,
++			APM_CMD_SET_CFG, cmd_header->payload_size);
++		goto exit;
++	}
++
+ 	GSL_LOG_PKT("send_pkt", graph->src_port, gsl_msg.gpr_packet,
+ 		sizeof(*gsl_msg.gpr_packet) + sizeof(*cmd_header),	gsl_msg.payload,
+ 		cmd_header->payload_size);
+@@ -886,6 +902,18 @@ static int32_t gsl_graph_send_nonpersist_cal(struct gsl_graph *graph,
+ 	if (rc)
+ 		GSL_ERR("send non-perist cal failed %d", rc);
+ 
++	{
++		int32_t sync_rc;
++
++		sync_rc = gsl_msg.shmem.handle ?
++			gsl_shmem_sync_for_cpu(&gsl_msg.shmem) : AR_EOK;
++
++		GSL_DBG("opcode=0x%x gpr_rsp_rc=%d sync_for_cpu_rc=%d size=0x%x",
++			APM_CMD_SET_CFG, rc, sync_rc, rsp_struct.buf_size);
++		if (sync_rc && !rc)
++			rc = sync_rc;
++	}
++
+ exit:
+ 	gsl_msg_free(&gsl_msg);
+ 	return rc;
+@@ -3194,9 +3222,16 @@ static int32_t gsl_graph_open_sgids_and_connections(struct gsl_graph *graph,
+ 	 * Allocate shared memory to hold spf blob (sg data and connections)
+ 	 * for OPEN command and map on SPF
+ 	 */
+-	rc = gsl_msg_alloc(APM_CMD_GRAPH_OPEN, graph->src_port,
++	/*
++	 * Force a dedicated backing page (not the shared scratch bin) so the
++	 * whole-fd DMA_BUF_IOCTL_SYNC below cannot race with an unrelated
++	 * sibling block's CPU writes on the same page. See
++	 * config2-manifests/06-cache-coherency-design-decision.md.
++	 */
++	rc = gsl_msg_alloc_ext(APM_CMD_GRAPH_OPEN, graph->src_port,
+ 		GSL_GPR_DST_PORT_APM, sizeof(*open_cmd), 0, graph->proc_id,
+-		graph_open_size, false, &gsl_msg);
++		graph_open_size, false, GSL_GET_SPF_SS_MASK(graph->proc_id),
++		GSL_SHMEM_DEDICATED_PAGE, 0, &gsl_msg);
+ 	if (rc) {
+ 		GSL_ERR("GSL MSG alloc failed size: %d rc:%d", graph_open_size, rc);
+ 		goto free_sg_prop_data;
+@@ -3229,12 +3264,32 @@ static int32_t gsl_graph_open_sgids_and_connections(struct gsl_graph *graph,
+ 	open_cmd->mem_map_handle = gsl_msg.shmem.spf_mmap_handle;
+ 	open_cmd->payload_size = graph_open_size;
+ 
++	/* In-band messages have no shared-memory handle to synchronize. */
++	rc = gsl_msg.shmem.handle ?
++		gsl_shmem_sync_for_device(&gsl_msg.shmem) : AR_EOK;
++	if (rc) {
++		GSL_ERR("sync_for_device failed %d, opcode 0x%x size %d", rc,
++			APM_CMD_GRAPH_OPEN, graph_open_size);
++		goto free_gsl_msg;
++	}
++
+ 	GSL_LOG_PKT("send_pkt", graph->src_port, gsl_msg.gpr_packet,
+ 		sizeof(*gsl_msg.gpr_packet) + sizeof(*open_cmd), gsl_msg.payload,
+ 		graph_open_size);
+ 
+ 	rc = gsl_send_spf_cmd_wait_for_basic_rsp(&gsl_msg.gpr_packet,
+ 		&graph->graph_signal[GRAPH_CTRL_GRP1_CMD_SIG]);
++	{
++		int32_t sync_rc;
++
++		sync_rc = gsl_msg.shmem.handle ?
++			gsl_shmem_sync_for_cpu(&gsl_msg.shmem) : AR_EOK;
++
++		GSL_DBG("opcode=0x%x gpr_rsp_rc=%d sync_for_cpu_rc=%d size=%d",
++			APM_CMD_GRAPH_OPEN, rc, sync_rc, graph_open_size);
++		if (sync_rc && !rc)
++			rc = sync_rc;
++	}
+ 	if (rc) {
+ 		GSL_ERR("Graph open failed:%d", rc);
+ 		goto free_gsl_msg;
+diff --git a/gsl/src/gsl_shmem_mgr.c b/gsl/src/gsl_shmem_mgr.c
+index 5326797..15edb3e 100644
+--- a/gsl/src/gsl_shmem_mgr.c
++++ b/gsl/src/gsl_shmem_mgr.c
+@@ -1716,6 +1716,51 @@ uint64_t gsl_shmem_get_metadata(
+ 	return (alloc_data->handle)->shmem_info.metadata;
+ }
+ 
++/**
++ * See gsl_shmem_mgr.h for the ownership-transfer contract. Both
++ * functions refuse to operate on an allocation that was not forced into
++ * the dedicated bin, since DMA_BUF_IOCTL_SYNC has no offset/length and
++ * would otherwise transition cache ownership for the whole page,
++ * including any unrelated sibling blocks still live on it.
++ */
++int32_t gsl_shmem_sync_for_device(const struct gsl_shmem_alloc_data *alloc_data)
++{
++	struct gsl_shmem_page *page = NULL;
++
++	if (!alloc_data || !alloc_data->handle) {
++		GSL_ERR("invalid alloc_data");
++		return AR_EBADPARAM;
++	}
++
++	page = alloc_data->handle;
++	if (page->bin_idx != GSL_SHMEM_MGR_BIN_IDX_DEDICATED) {
++		GSL_ERR("refusing whole-fd sync for non-dedicated bin_idx %u, would "
++			"race with sibling blocks sharing this page", page->bin_idx);
++		return AR_EBADPARAM;
++	}
++
++	return ar_shmem_sync_for_device(&page->shmem_info);
++}
++
++int32_t gsl_shmem_sync_for_cpu(const struct gsl_shmem_alloc_data *alloc_data)
++{
++	struct gsl_shmem_page *page = NULL;
++
++	if (!alloc_data || !alloc_data->handle) {
++		GSL_ERR("invalid alloc_data");
++		return AR_EBADPARAM;
++	}
++
++	page = alloc_data->handle;
++	if (page->bin_idx != GSL_SHMEM_MGR_BIN_IDX_DEDICATED) {
++		GSL_ERR("refusing whole-fd sync for non-dedicated bin_idx %u, would "
++			"race with sibling blocks sharing this page", page->bin_idx);
++		return AR_EBADPARAM;
++	}
++
++	return ar_shmem_sync_for_cpu(&page->shmem_info);
++}
++
+ int32_t gsl_shmem_hyp_assign(gsl_shmem_handle_t alloc_handle,
+ 	uint64_t dest_sys, uint64_t src_sys)
+ {

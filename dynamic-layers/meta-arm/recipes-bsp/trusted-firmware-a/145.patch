@@ -1,0 +1,105 @@
+From 18dd995590b80c8116475ac0f491f5bc8ebe0c9b Mon Sep 17 00:00:00 2001
+From: Bharath N <bhn@qti.qualcomm.com>
+Date: Wed, 2 Dec 2026 15:14:21 +0530
+Subject: [PATCH] bruin/shikra: handle AP non-secure watchdog bite in EL3
+
+When the AP non-secure watchdog fires a bite (SPI 0x21), EL3 must
+intercept it and trigger a secure watchdog reset.
+
+Add WDOG_NSEC_BITE_INT_ID to bruin/watchdog_defs.h and register an
+EL3 handler for it in qti_watchdog_platform_init(). The GIC SPI is
+routed to any available CPU via GICV3_IRM_ANY so the interrupt is
+not lost if the primary CPU is offline.
+
+The new code is guarded by #ifdef WDOG_NSEC_BITE_INT_ID so existing
+hoya targets that do not define the symbol are unaffected.
+
+Change-Id: Ie73a9a5e9637c2c63f617bf6b4a2d2454c3b444b
+Signed-off-by: Bharath N <bhn@qti.qualcomm.com>
+Upstream-Status: Submitted [https://github.com/qualcomm-linux/trusted-firmware-a/pull/145]
+---
+ .../qti/watchdog/bruin/watchdog_defs.h        |  3 +-
+ .../hoya/common/src/qti_watchdog_platform.c   | 35 +++++++++++++++++++
+ 2 files changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/include/drivers/qti/watchdog/bruin/watchdog_defs.h b/include/drivers/qti/watchdog/bruin/watchdog_defs.h
+index 4b00174e5..980564dd3 100644
+--- a/include/drivers/qti/watchdog/bruin/watchdog_defs.h
++++ b/include/drivers/qti/watchdog/bruin/watchdog_defs.h
+@@ -7,9 +7,10 @@
+ #ifndef WATCHDOG_DEFS_H
+ #define WATCHDOG_DEFS_H
+ 
+-#include "shikra_def.h"
++#include <lib/utils_def.h>
+ 
+ #define WDOG_BARK_INT_ID		(0x132)
++#define WDOG_NSEC_BITE_INT_ID		(0x21)
+ 
+ #define WDOG_REG_BASE			0x04407000
+ #define WDOG_RESET_ADDR			(WDOG_REG_BASE + 0x0)
+diff --git a/plat/qti/hoya/common/src/qti_watchdog_platform.c b/plat/qti/hoya/common/src/qti_watchdog_platform.c
+index bdadd1300..6fb23d1c3 100644
+--- a/plat/qti/hoya/common/src/qti_watchdog_platform.c
++++ b/plat/qti/hoya/common/src/qti_watchdog_platform.c
+@@ -4,12 +4,18 @@
+  * SPDX-License-Identifier: BSD-3-Clause
+  */
+ 
++#include <stdbool.h>
++
+ #include <common/debug.h>
++#include <drivers/arm/gicv3.h>
+ 
+ #include <drivers/qti/watchdog/watchdog.h>
+ #include <qti_interrupt_svc.h>
++#include <qti_plat.h>
+ #include <watchdog_defs.h>
+ 
++#define WDOG_NSEC_RESET_DELAY_MS	500U
++
+ static void *bark_handler(void *ctx)
+ {
+ 	qti_watchdog_pet();
+@@ -17,6 +23,22 @@ static void *bark_handler(void *ctx)
+ 	return ctx;
+ }
+ 
++#ifdef WDOG_NSEC_BITE_INT_ID
++static void *nsec_bite_handler(void *ctx)
++{
++	(void)ctx;
++
++	ERROR("AP-NSEC watchdog bite\n");
++	qti_watchdog_force_bite(WDOG_NSEC_RESET_DELAY_MS);
++
++	while (true) {
++		/* Wait for the secure watchdog to reset the device. */
++	}
++
++	return ctx;
++}
++#endif
++
+ int qti_watchdog_platform_init(void)
+ {
+ 	int ret;
+@@ -28,5 +50,18 @@ int qti_watchdog_platform_init(void)
+ 	}
+ 
+ 	qti_watchdog_set_target(QTI_WATCHDOG_CPU_WAKEUP);
++
++#ifdef WDOG_NSEC_BITE_INT_ID
++	ret = qti_register_intr_type_el3(WDOG_NSEC_BITE_INT_ID,
++					 nsec_bite_handler, NULL);
++	if (ret != 0) {
++		ERROR("Failure registering AP-NSEC watchdog bite: %d\n", ret);
++		qti_unregister_intr_type_el3(WDOG_BARK_INT_ID);
++		return ret;
++	}
++
++	gic_set_spi_routing(WDOG_NSEC_BITE_INT_ID, GICV3_IRM_ANY, 0U);
++#endif
++
+ 	return 0;
+ }
