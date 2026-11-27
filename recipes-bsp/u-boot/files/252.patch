@@ -1,0 +1,332 @@
+From 5c6497bfa74699e46227a4e125ac29d1eef53624 Mon Sep 17 00:00:00 2001
+From: KR Sowmiya <kr.sowmiya@oss.qualcomm.com>
+Date: Thu, 29 Oct 2026 11:39:28 +0530
+Subject: [PATCH] board: qcom: shikra: add support for ramdump collection
+
+Add a second QCLIB invocation path in SPL to support ramdump
+collection on Shikra.
+
+When TCSR_BOOT_MISC_DETECT bits indicate a ramdump flow, SPL now:
+- re-initializes boot MMC after the first QCLIB run,
+- reloads FIT with post-DDR config,
+- invokes QCLIB again in stage-2 mode.
+
+To support this, introduce a QCLIB stage selector
+(`qclib_set_stage()` with `QCLIB_STAGE_1/2`) and extend the common
+QCLIB path with stage-2 handling:
+- parse `ramdump_1` from FIT,
+- add `ramdump_metadata` to the interface table,
+- add stage-2 specific interface table entries via
+  `qcom_spl_soc_qclib_stage2_override()`.
+
+Signed-off-by: KR Sowmiya <kr.sowmiya@oss.qualcomm.com>
+Upstream-Status: Submitted [https://github.com/qualcomm-linux/u-boot/pull/252]
+---
+ arch/arm/mach-snapdragon/include/mach/qclib.h | 14 ++++
+ arch/arm/mach-snapdragon/qclib.c              | 83 +++++++++++++++++--
+ board/qualcomm/shikra/spl-shikra.c            | 62 +++++++++++++-
+ 3 files changed, 151 insertions(+), 8 deletions(-)
+
+diff --git a/arch/arm/mach-snapdragon/include/mach/qclib.h b/arch/arm/mach-snapdragon/include/mach/qclib.h
+index a643f3240c5..013180c2906 100644
+--- a/arch/arm/mach-snapdragon/include/mach/qclib.h
++++ b/arch/arm/mach-snapdragon/include/mach/qclib.h
+@@ -11,6 +11,11 @@
+ #define IF_TABLE_VERSION		0x1
+ #define QCSDI				"qcsdi"
+ #define QCLIB_LOG_BUFFER		"qclib_log_buffer"
++#define RAMDUMP_METADATA		"ramdump_metadata"
++
++/* QCLIB invocation stages, used with qclib_set_stage() */
++#define QCLIB_STAGE_1			1
++#define QCLIB_STAGE_2			2
+ 
+ /* interface_table.global_attributes bits */
+ #define QCLIB_GA_ENABLE_UART_LOGGING	BIT(0)
+@@ -90,10 +95,19 @@ void qcom_spl_soc_rpm_reset(void);
+ int qcom_spl_soc_pre_qclib_routine(void);
+ int qcom_spl_soc_qclib_override(struct interface_table *table, const void *fit,
+ 				int images_node);
++int qcom_spl_soc_qclib_stage2_override(struct interface_table *table,
++				       const void *fit, int images_node);
+ int qcom_spl_soc_post_qclib_routine(struct interface_table *if_tbl);
+ 
+ int qclib_populate_interface_table(struct interface_table *if_tbl,
+ 				   const void *fit, int images_node);
+ int qcom_spl_invoke_qclib(void);
+ 
++/*
++ * Stage selector for qcom_spl_invoke_qclib(). Defaults to stage 1; a
++ * caller needing a later invocation (e.g. the stage-2 ramdump collector
++ * entry) sets this before calling qcom_spl_invoke_qclib() again.
++ */
++void qclib_set_stage(u32 stage);
++
+ #endif /* __QCLIB_H__ */
+diff --git a/arch/arm/mach-snapdragon/qclib.c b/arch/arm/mach-snapdragon/qclib.c
+index 557300cd7c7..32e1db37a84 100644
+--- a/arch/arm/mach-snapdragon/qclib.c
++++ b/arch/arm/mach-snapdragon/qclib.c
+@@ -9,6 +9,7 @@
+ #include <cpu_func.h>
+ #include <errno.h>
+ #include <fdt_support.h>
++#include <image.h>
+ #include <linux/kernel.h>
+ #include <linux/string.h>
+ #include <linux/types.h>
+@@ -18,6 +19,20 @@ static u64 g_qcsdi_address __section(".data");
+ static u64 g_log_buffer_entry __section(".data");
+ static u64 g_ddr_sr_exit_address __section(".data");
+ 
++/*
++ * Which QCLIB stage the next qcom_spl_invoke_qclib() call should run as.
++ * Defaults to stage 1 (the common/initial QCLIB entry). A caller that
++ * needs a later invocation (e.g. the stage-2 ramdump collector entry)
++ * sets this explicitly via qclib_set_stage() before calling
++ * qcom_spl_invoke_qclib() again, instead of passing a stage argument.
++ */
++static u32 g_qclib_stage __section(".data") = QCLIB_STAGE_1;
++
++void qclib_set_stage(u32 stage)
++{
++	g_qclib_stage = stage;
++}
++
+ u64 qclib_get_ddr_sr_exit_address(void)
+ {
+ 	return g_ddr_sr_exit_address;
+@@ -48,6 +63,19 @@ void qclib_set_log_buffer_entry(u64 address)
+ 	g_log_buffer_entry = address;
+ }
+ 
++static inline void qclib_init_iftbl(struct interface_table *table)
++{
++	if (!table)
++		return;
++
++	memset(table, 0, sizeof(*table));
++	memcpy(table->magic_key, MAGIC_KEY, strlen(MAGIC_KEY));
++	table->version = IF_TABLE_VERSION;
++	table->num_entries = 0;
++	table->max_entries = MAX_ENTRIES;
++	table->global_attributes = 0;
++}
++
+ int qclib_add_iftbl_entry(struct interface_table *table,
+ 			  const char *name, u64 address, u32 size)
+ {
+@@ -102,6 +130,12 @@ int __weak qcom_spl_soc_qclib_override(struct interface_table *table,
+ 	return 0;
+ }
+ 
++int __weak qcom_spl_soc_qclib_stage2_override(struct interface_table *table,
++					      const void *fit, int images_node)
++{
++	return 0;
++}
++
+ int __weak qcom_spl_soc_post_qclib_routine(struct interface_table *if_tbl)
+ {
+ 	return 0;
+@@ -135,7 +169,7 @@ int __weak qclib_populate_interface_table(struct interface_table *if_tbl,
+ }
+ 
+ static int qclib_find_fit_nodes(const void *fit, int *images_node,
+-				int *qclib_node)
++				int *qclib_node, int *ramdump_node)
+ {
+ 	*images_node = fdt_subnode_offset(fit, 0, "images");
+ 	if (*images_node < 0) {
+@@ -149,6 +183,14 @@ static int qclib_find_fit_nodes(const void *fit, int *images_node,
+ 		return -ENOENT;
+ 	}
+ 
++	if (g_qclib_stage == QCLIB_STAGE_2) {
++		*ramdump_node = fdt_subnode_offset(fit, *images_node, "ramdump_1");
++		if (*ramdump_node < 0) {
++			pr_err("Failed to find ramdump_1 node in FIT\n");
++			return -ENOENT;
++		}
++	}
++
+ 	return 0;
+ }
+ 
+@@ -157,16 +199,18 @@ int qcom_spl_invoke_qclib(void)
+ 	int ret;
+ 	int images_node;
+ 	int qclib_node;
++	int ramdump_node = -1;
+ 	const void *fit;
+ 	struct interface_table if_tbl;
+ 	u64 entry_point;
++	u32 stage = g_qclib_stage;
+ 
+ 	/* Get FIT image from SPL load address */
+ 	fit = (const void *)CONFIG_SPL_LOAD_FIT_ADDRESS;
+ 
+ 	pr_debug("QCLIB invoke: fit=%p\n", fit);
+ 
+-	ret = qclib_find_fit_nodes(fit, &images_node, &qclib_node);
++	ret = qclib_find_fit_nodes(fit, &images_node, &qclib_node, &ramdump_node);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -174,18 +218,43 @@ int qcom_spl_invoke_qclib(void)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = qclib_populate_interface_table(&if_tbl, fit, images_node);
+-	if (ret)
+-		return ret;
+-
+ 	ret = qcom_spl_get_fit_img_entry_point((void *)fit, qclib_node, &entry_point);
+ 	if (ret) {
+-		pr_err("Failed to get qcom-lib-1 entry point (%d)\n", ret);
++		pr_err("Failed to get qcom-lib-1 entry point (%d)\n", stage, ret);
+ 		return ret;
+ 	}
+ 
+ 	pr_info("Jumping to qcom-lib-1 at 0x%llx\n", entry_point);
+ 
++	if (stage == QCLIB_STAGE_2) {
++		ulong ramdump_load_addr = 0;
++
++		if (fit_image_get_load(fit, ramdump_node, &ramdump_load_addr)) {
++			pr_err("Failed to get ramdump load address\n");
++			return -ENOENT;
++		}
++
++		qclib_init_iftbl(&if_tbl);
++		if_tbl.global_attributes |= QCLIB_GA_ENABLE_UART_LOGGING;
++
++		ret = qclib_add_iftbl_entry(&if_tbl, QCLIB_LOG_BUFFER, 0, 0);
++		if (ret)
++			return ret;
++
++		ret = qcom_spl_soc_qclib_stage2_override(&if_tbl, fit, images_node);
++		if (ret)
++			return ret;
++
++		ret = qclib_add_iftbl_entry(&if_tbl, RAMDUMP_METADATA,
++					    ramdump_load_addr, 0);
++		if (ret)
++			return ret;
++	} else {
++		ret = qclib_populate_interface_table(&if_tbl, fit, images_node);
++		if (ret)
++			return ret;
++	}
++
+ 	/*
+ 	 * QCLIB is a separately-linked firmware image, not an AAPCS64
+ 	 * callee - a plain C function-pointer call risks the compiler
+diff --git a/board/qualcomm/shikra/spl-shikra.c b/board/qualcomm/shikra/spl-shikra.c
+index 1526daee96a..287caa1ce3a 100644
+--- a/board/qualcomm/shikra/spl-shikra.c
++++ b/board/qualcomm/shikra/spl-shikra.c
+@@ -7,6 +7,7 @@
+ #include <cpu_func.h>
+ #include <asm/io.h>
+ #include <asm/sections.h>
++#include <asm/global_data.h>
+ #include <asm/system.h>
+ #include <asm/armv8/mmu.h>
+ #include <dm/uclass.h>
+@@ -170,6 +171,9 @@ int arm_reserve_mmu(void)
+ #define SHIKRA_RPM_STAGING_ADDR			0x04690000
+ #define SHIKRA_RPM_STAGING_SIZE			0x1363c
+ 
++#define SHIKRA_TCSR_BOOT_MISC_DETECT_ADDR	0x003d3000
++#define SHIKRA_TCSR_BOOT_MISC_DETECT_MASK	(BIT(4) | BIT(5))
++
+ #define QCOM_SPL_FIT_IMG_PARTITION	"uefi_a"
+ 
+ enum {
+@@ -298,6 +302,16 @@ static void shikra_release_qupfw(void)
+ #endif
+ }
+ 
++static int shikra_load_fit_config(u8 boot_device, bool post_ddr)
++{
++	if (post_ddr)
++		gd->flags |= GD_FLG_SPL_INIT;
++	else
++		gd->flags &= ~GD_FLG_SPL_INIT;
++
++	return qcom_spl_loader_pre_ddr(boot_device);
++}
++
+ void board_init_f(ulong dummy)
+ {
+ 	int boot_device;
+@@ -346,7 +360,7 @@ void board_init_f(ulong dummy)
+ 	enable_caches();
+ #endif
+ 
+-	ret = qcom_spl_loader_pre_ddr(boot_device);
++	ret = shikra_load_fit_config(boot_device, false);
+ 	if (ret) {
+ 		pr_debug("qcom_spl_loader_pre_ddr() failed (%d)\n", ret);
+ 		goto fail;
+@@ -358,6 +372,29 @@ void board_init_f(ulong dummy)
+ 		goto fail;
+ 	}
+ 
++	if (readl(SHIKRA_TCSR_BOOT_MISC_DETECT_ADDR) &
++	    SHIKRA_TCSR_BOOT_MISC_DETECT_MASK)
++	{
++		ret = shikra_prepare_mmc(boot_device);
++		if (ret) {
++			pr_err("Failed to re-init boot MMC after QCLIB (%d)\n", ret);
++			goto fail;
++		}
++
++		ret = shikra_load_fit_config(boot_device, true);
++		if (ret) {
++			pr_err("Failed loading post-ddr FIT config (%d)\n", ret);
++			goto fail;
++		}
++
++		qclib_set_stage(QCLIB_STAGE_2);
++		ret = qcom_spl_invoke_qclib();
++		if (ret) {
++			pr_err("qcom_spl_invoke_qclib() stage 2 failed (%d)\n", ret);
++			goto fail;
++		}
++	}
++
+ 	board_init_r(NULL, 0);
+ 
+ fail:
+@@ -411,6 +448,29 @@ int qcom_spl_soc_qclib_override(struct interface_table *table,
+ 	return qclib_add_iftbl_entry(table, SHIKRA_DDR_SR_EXIT, 0, 0);
+ }
+ 
++int qcom_spl_soc_qclib_stage2_override(struct interface_table *table,
++				       const void *fit, int images_node)
++{
++	static const struct {
++		const char *name;
++		u32 size;
++	} fit_blobs[] = {
++		{ SHIKRA_PMIC_COCOS, SHIKRA_PMIC_COCOS_SIZE },
++		{ SHIKRA_PMIC_WAILUA, SHIKRA_PMIC_WAILUA_SIZE },
++	};
++	uint i;
++	int ret;
++
++	for (i = 0; i < ARRAY_SIZE(fit_blobs); i++) {
++		ret = qclib_add_iftbl_fit_blob(table, fit, images_node,
++					       fit_blobs[i].name, fit_blobs[i].size);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
+ void qcom_spl_soc_shrm_reset(void)
+ {
+ 	writel(SHIKRA_SHRM2_SPROC_CTRL_DEBUG_SW_RESET_BMSK |
