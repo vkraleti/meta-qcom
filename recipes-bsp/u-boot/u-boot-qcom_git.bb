@@ -209,28 +209,21 @@ uboot_assemble_fitimage_helper:append() {
     fi
 }
 
+# The FIT inputs deployed alongside the loadables, which follow
+# UBOOT_FIT_LOADABLES through QCOM_UBOOT_SPL_FIT_FILES. The segment file names
+# come from the manifest, so do_deploy reads it as well.
 QCOM_UBOOT_SPL_FIT_DEPLOY_FILES ?= "\
     u-boot.bin \
     ${@'' if d.getVar('QCOM_UBOOT_SPL_FIT_ATF_ELF') == '1' else 'bl31.bin'} \
     tee-raw.bin \
-    Pmic_Cocos.bin \
-    Pmic_Wailua.bin \
-    900B_7_0100_1_dcb.bin \
-    900B_7_0100_0_dcb.bin \
-    Shikra_LCP.bin \
-    fit-elf/shrm_1.bin \
-    fit-elf/shrm_2.bin \
-    fit-elf/qclib_1.bin \
-    fit-elf/qclib_2.bin \
-    fit-elf/rpm_1.bin \
-    fit-elf/rpm_2.bin \
     u-boot.its \
     u-boot-nodtb.bin \
     u-boot.dtb \
 "
+do_deploy[prefuncs] += "qcom_spl_fit_segments"
 
 uboot_deploy_config:append() {
-    for fit_file in ${QCOM_UBOOT_SPL_FIT_DEPLOY_FILES}; do
+    for fit_file in ${QCOM_UBOOT_SPL_FIT_DEPLOY_FILES} ${QCOM_UBOOT_SPL_FIT_FILES}; do
             if [ ! -f ${B}/${builddir}/${fit_file} ]; then
                 bbwarn "fitimage: ${fit_file} missing in ${B}/${builddir}, not deployed"
                 continue

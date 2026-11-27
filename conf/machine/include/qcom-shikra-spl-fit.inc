@@ -20,16 +20,17 @@ QCOM_UBOOT_SPL_FIT_ATF_ELF ?= "1"
 # The SPL loads the image data stored after the FIT
 UBOOT_FIT_MKIMAGE_EXTRA_OPTS ?= "-E"
 
-# SHRM, QcLib and RPM come split per ELF segment, with their load and entry
-# addresses in the release's fit-elf/manifest.json.
+# SHRM, QcLib, RPM and RAM dump come split per ELF segment, with their load
+# and entry addresses in the release's fit-elf/manifest.json.
 QCOM_UBOOT_SPL_FIT_SEGMENTS ?= "fit-elf"
 
-# The PMIC, DCB, SHRM, QcLib, ECC and RPM blobs, all from
-# QCOM_UBOOT_SPL_FIT_FIRMWARE. All but RPM are loaded by the SPL at the
-# pre-ddr stage; RPM goes with BL31/OP-TEE/U-Boot at post-ddr.
+# The PMIC, DCB, SHRM, QcLib, ECC, RPM and RAM dump blobs, all from
+# QCOM_UBOOT_SPL_FIT_FIRMWARE. All but RPM and RAM dump are loaded by the SPL
+# at the pre-ddr stage; those two go with BL31/OP-TEE/U-Boot at post-ddr.
 UBOOT_FIT_LOADABLES ?= "\
     pmic_cocos pmic_wailua dcb_lp4 dcb_lp5 ecc \
-    shrm_1 shrm_2 qclib_1 qclib_2 rpm_1 rpm_2 \
+    shrm_1 shrm_2 qclib_1 qclib_2 qclib_3 qclib_4 rpm_1 rpm_2 \
+    ramdump_1 ramdump_2 \
 "
 
 UBOOT_FIT_LOADABLE_DESCRIPTION[pmic_cocos] ?= "PMIC Cocos Config"
@@ -63,10 +64,14 @@ UBOOT_FIT_LOADABLE_DESCRIPTION[shrm_1] ?= "SHRM segment 1"
 UBOOT_FIT_LOADABLE_DESCRIPTION[shrm_2] ?= "SHRM segment 2"
 UBOOT_FIT_LOADABLE_DESCRIPTION[qclib_1] ?= "QcLib segment 1"
 UBOOT_FIT_LOADABLE_DESCRIPTION[qclib_2] ?= "QcLib segment 2"
+UBOOT_FIT_LOADABLE_DESCRIPTION[qclib_3] ?= "QcLib segment 3"
+UBOOT_FIT_LOADABLE_DESCRIPTION[qclib_4] ?= "QcLib segment 4"
 UBOOT_FIT_LOADABLE_DESCRIPTION[rpm_1] ?= "RPM segment 1"
 UBOOT_FIT_LOADABLE_DESCRIPTION[rpm_2] ?= "RPM segment 2"
+UBOOT_FIT_LOADABLE_DESCRIPTION[ramdump_1] ?= "RAM dump segment 1"
+UBOOT_FIT_LOADABLE_DESCRIPTION[ramdump_2] ?= "RAM dump segment 2"
 
-UBOOT_FIT_CONF_LOADABLES ?= "rpm_1 rpm_2"
+UBOOT_FIT_CONF_LOADABLES ?= "rpm_1 rpm_2 ramdump_1 ramdump_2"
 
 # The SPL picks the configuration by description, "pre-ddr" ahead of DDR
 # init and "post-ddr" (set in qcom-uboot-spl-fit.inc) after it.
@@ -74,5 +79,5 @@ UBOOT_FIT_CONFIGURATIONS ?= "pre-ddr"
 UBOOT_FIT_CONFIGURATION_DESCRIPTION[pre-ddr] ?= "pre-ddr"
 UBOOT_FIT_CONFIGURATION_LOADABLES[pre-ddr] ?= "\
     pmic_cocos pmic_wailua dcb_lp4 dcb_lp5 ecc \
-    shrm_1 shrm_2 qclib_1 qclib_2 \
+    shrm_1 shrm_2 qclib_1 qclib_2 qclib_3 qclib_4 \
 "
