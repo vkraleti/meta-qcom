@@ -20,6 +20,9 @@ QCOM_UBOOT_SPL_MBN_SIGN ?= "1"
 # the machine hasn't set.
 QCOM_UBOOT_SPL_FIT_SEGMENTS ?= ""
 
+# "1" to load BL31 from bl31.elf split per PT_LOAD segment instead of bl31.bin.
+QCOM_UBOOT_SPL_FIT_ATF_ELF ?= "0"
+
 # The machines using the SPL FIT name the recipes providing the FIT images.
 # The names stay empty for every other machine, so they add nothing there.
 DEPENDS += "${QCOM_UBOOT_SPL_FIT_ATF} ${QCOM_UBOOT_SPL_FIT_TEE} ${QCOM_UBOOT_SPL_FIT_FIRMWARE}"
@@ -76,7 +79,9 @@ do_compile:prepend() {
 uboot_compile_config:append() {
     if [ "${QCOM_UBOOT_SPL_FIT}" = "1" ]; then
         # Where uboot-sign's /incbin/ defaults expect them.
-        install -m 0644 ${RECIPE_SYSROOT}/firmware/${QCOM_UBOOT_SPL_FIT_ATF}/bl31.bin ${B}/${builddir}/bl31.bin
+        if [ "${QCOM_UBOOT_SPL_FIT_ATF_ELF}" != "1" ]; then
+            install -m 0644 ${RECIPE_SYSROOT}/firmware/${QCOM_UBOOT_SPL_FIT_ATF}/bl31.bin ${B}/${builddir}/bl31.bin
+        fi
         install -m 0644 ${RECIPE_SYSROOT}${nonarch_base_libdir}/firmware/tee-raw.bin ${B}/${builddir}/tee-raw.bin
         if [ -n "${QCOM_UBOOT_SPL_FIT_FIRMWARE}" ]; then
             for fit_file in ${QCOM_UBOOT_SPL_FIT_FILES}; do
@@ -126,6 +131,53 @@ python qcom_spl_fit_segments() {
 }
 do_uboot_assemble_fitimage[prefuncs] += "qcom_spl_fit_segments"
 
+# The segment holding the entry point becomes atf, the others post-ddr loadables.
+python qcom_spl_fit_atf_elf() {
+    import struct
+
+    if d.getVar('QCOM_UBOOT_SPL_FIT') != '1' or d.getVar('QCOM_UBOOT_SPL_FIT_ATF_ELF') != '1':
+        return
+
+    elf = os.path.join(d.getVar('RECIPE_SYSROOT'), 'firmware', d.getVar('QCOM_UBOOT_SPL_FIT_ATF'), 'bl31.elf')
+    with open(elf, 'rb') as f:
+        data = f.read()
+    if data[:6] != b'\x7fELF\x02\x01':
+        bb.fatal('%s: not a little-endian ELF64' % elf)
+    entry, phoff = struct.unpack_from('<QQ', data, 0x18)
+    phentsize, phnum = struct.unpack_from('<HH', data, 0x36)
+
+    outdir = os.path.join(d.getVar('B'), 'bl31-elf')
+    bb.utils.remove(outdir, recurse=True)
+    bb.utils.mkdirhier(outdir)
+
+    found = False
+    loadables = []
+    for i in range(phnum):
+        p_type, _, offset, _, paddr, filesz = struct.unpack_from('<IIQQQQ', data, phoff + i * phentsize)
+        if p_type != 1 or not filesz:
+            continue
+        name = 'bl31_%d' % (len(loadables) + found + 1)
+        path = os.path.join(outdir, name + '.bin')
+        with open(path, 'wb') as f:
+            f.write(data[offset:offset + filesz])
+        if paddr <= entry < paddr + filesz:
+            found = True
+            d.setVar('UBOOT_FIT_ARM_TRUSTED_FIRMWARE_IMAGE', path)
+            d.setVar('UBOOT_FIT_ARM_TRUSTED_FIRMWARE_LOADADDRESS', hex(paddr))
+            d.setVar('UBOOT_FIT_ARM_TRUSTED_FIRMWARE_ENTRYPOINT', hex(entry))
+        else:
+            loadables.append(name)
+            d.setVarFlag('UBOOT_FIT_LOADABLE_FILENAME', name, path)
+            d.setVarFlag('UBOOT_FIT_LOADABLE_LOADADDRESS', name, hex(paddr))
+            d.setVarFlag('UBOOT_FIT_LOADABLE_DESCRIPTION', name, 'BL31 segment at %s' % hex(paddr))
+    if not found:
+        bb.fatal('%s: no PT_LOAD segment holds the entry point %s' % (elf, hex(entry)))
+
+    d.appendVar('UBOOT_FIT_LOADABLES', ' ' + ' '.join(loadables))
+    d.appendVar('UBOOT_FIT_CONF_LOADABLES', ' ' + ' '.join(loadables))
+}
+do_uboot_assemble_fitimage[prefuncs] += "qcom_spl_fit_atf_elf"
+
 # Rebuild the SPL after uboot-sign, and sign it as QCOM_SPL_FW_TYPE (with the
 # SWIV segment if QCOM_FW_SWIV_PLATFORM is set) unless U-Boot signs it.
 uboot_assemble_fitimage_helper:append() {
@@ -159,7 +211,7 @@ uboot_assemble_fitimage_helper:append() {
 
 QCOM_UBOOT_SPL_FIT_DEPLOY_FILES ?= "\
     u-boot.bin \
-    bl31.bin \
+    ${@'' if d.getVar('QCOM_UBOOT_SPL_FIT_ATF_ELF') == '1' else 'bl31.bin'} \
     tee-raw.bin \
     Pmic_Cocos.bin \
     Pmic_Wailua.bin \
@@ -185,6 +237,9 @@ uboot_deploy_config:append() {
             fi
             install -D -m 0644 ${B}/${builddir}/${fit_file} ${DEPLOYDIR}/fitimage/${fit_file}
     done
+    if [ "${QCOM_UBOOT_SPL_FIT_ATF_ELF}" = "1" ]; then
+        install -D -m 0644 -t ${DEPLOYDIR}/fitimage/bl31-elf ${B}/bl31-elf/*.bin
+    fi
     if [ "${QCOM_UBOOT_SPL_FIT}" = "1" ]; then
         if [ -f ${B}/${builddir}/u-boot-spl.mbn ]; then
             install -m 0644 ${B}/${builddir}/u-boot-spl.mbn ${DEPLOYDIR}/u-boot-spl-${type}.mbn

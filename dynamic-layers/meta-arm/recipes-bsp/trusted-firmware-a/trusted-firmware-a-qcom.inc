@@ -21,6 +21,8 @@ SRC_URI += " \
     file://137.patch \
     file://140.patch \
     file://tfa_modem_policy_wa.patch \
+    file://110.patch \
+    file://110-imem-fixup.patch \
 "
 
 ERROR_QA:remove = "patch-fuzz"
