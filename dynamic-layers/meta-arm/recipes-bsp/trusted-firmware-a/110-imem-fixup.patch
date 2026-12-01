@@ -1,0 +1,98 @@
+From e3ea003b28ce11cc95b0260b49b57118e8e12bd7 Mon Sep 17 00:00:00 2001
+From: Viswanath Kraleti <viswanath.kraleti@oss.qualcomm.com>
+Date: Tue, 1 Dec 2026 17:57:35 +0530
+Subject: [PATCH] bruin: shikra: keep the SDI crash path in IMEM and map IMEM
+ read-write
+
+PR 110 maps the whole 80 KB IMEM window as read-only code. The BL31 log
+buffer at TFA_IMEM_BASE is in that window, so BL31 hangs on its first
+log write after "Jumping to BL31".
+
+PR 110 also leaves the SDI code and data in DDR, because bl31.ld.S's
+.text and .data wildcards catch .text_imem and .data_imem. DDR isn't
+usable after the warm reset, so the crash path can't run from there.
+
+Map IMEM read-write and re-map only the IMEM code as read-only
+executable, as qti_setup_page_tables() does for the DDR image. Place
+.text_imem and a page-aligned .data_imem in IMEM, below the log buffer.
+
+Upstream-Status: Pending [to be folded into https://github.com/qualcomm-linux/trusted-firmware-a/pull/110]
+
+Assisted-by: Claude Code:claude-opus-5-5
+Signed-off-by: Viswanath Kraleti <viswanath.kraleti@oss.qualcomm.com>
+---
+ plat/qti/bruin/shikra/include/plat.ld.S | 14 ++++++++++++--
+ plat/qti/common/src/qti_common.c        | 17 +++++++++++++++--
+ 2 files changed, 27 insertions(+), 4 deletions(-)
+
+diff --git a/plat/qti/bruin/shikra/include/plat.ld.S b/plat/qti/bruin/shikra/include/plat.ld.S
+index 0e16b09a8..5821bbe55 100644
+--- a/plat/qti/bruin/shikra/include/plat.ld.S
++++ b/plat/qti/bruin/shikra/include/plat.ld.S
+@@ -60,11 +60,21 @@ SECTIONS
+ 		 */
+ 		KEEP(*bruin_helpers.o(.text.asm.plat_reset_handler))
+ 
++		/* SDI crash path, which runs after DDR is gone. */
++		*(.text_imem .text_imem.*)
++
+ 		. = ALIGN(8);
+ 		__BL31_IMEM_TEXT_END__ = .;
++	} >IMEM AT>IMEM
++
++	/* Page aligned so it never shares a page with the read-only code. */
++	.data_imem : ALIGN(PAGE_SIZE) {
++		__BL31_IMEM_DATA_START__ = .;
++		*(.data_imem .data_imem.*)
++		__BL31_IMEM_DATA_END__ = .;
+ 
+-		ASSERT(__BL31_IMEM_TEXT_END__ <= (ORIGIN(IMEM) + LENGTH(IMEM)),
+-		       ".text_imem exceeds the reserved IMEM region");
++		ASSERT(__BL31_IMEM_DATA_END__ <= TFA_IMEM_BASE,
++		       "BL31 IMEM sections overlap the BL31 log buffer");
+ 	} >IMEM AT>IMEM
+ }
+ 
+diff --git a/plat/qti/common/src/qti_common.c b/plat/qti/common/src/qti_common.c
+index 3e58b94e3..31450032b 100644
+--- a/plat/qti/common/src/qti_common.c
++++ b/plat/qti/common/src/qti_common.c
+@@ -13,6 +13,7 @@
+ #include <common/debug.h>
+ #include <lib/mmio.h>
+ #include <lib/smccc.h>
++#include <lib/utils_def.h>
+ #include <lib/xlat_tables/xlat_tables_v2.h>
+ #include <services/arm_arch_svc.h>
+ 
+@@ -26,6 +27,10 @@
+  * qti_configure_mmu_elx() will give the available subset of that,
+  */
+ 
++#ifdef PLAT_IMEM_BASE
++extern char __BL31_IMEM_TEXT_START__[], __BL31_IMEM_TEXT_END__[];
++#endif
++
+ const mmap_region_t plat_qti_mmap[] = {
+ #ifdef PLAT_IMEM_BASE
+ 	MAP_REGION_FLAT(QTI_DEVICE_BASE, (PLAT_IMEM_BASE-QTI_DEVICE_BASE),
+@@ -169,9 +174,17 @@ void qti_setup_page_tables(uintptr_t total_base, size_t total_size,
+ 	mmap_add(plat_qti_mmap);
+ 
+ #ifdef PLAT_IMEM_BASE
+-	/* Map IMEM as executable code region for split-architecture platforms */
++	/*
++	 * Map IMEM read-write, for the log buffer and .data_imem, then re-map
++	 * the BL31 code in it as read-only executable.
++	 */
+ 	mmap_add_region(PLAT_IMEM_BASE, PLAT_IMEM_BASE,
+-			PLAT_IMEM_SIZE, MT_CODE | MT_SECURE);
++			PLAT_IMEM_SIZE, MT_MEMORY | MT_RW | EL3_PAS);
++	mmap_add_region((uintptr_t)__BL31_IMEM_TEXT_START__,
++			(uintptr_t)__BL31_IMEM_TEXT_START__,
++			round_up((uintptr_t)__BL31_IMEM_TEXT_END__, PAGE_SIZE) -
++			(uintptr_t)__BL31_IMEM_TEXT_START__,
++			MT_CODE | EL3_PAS);
+ #endif
+ 
+ 	/* Create the page tables to reflect the above mappings */
