@@ -32,6 +32,8 @@ KERNEL_LOCALVERSION ?= "${@qcom_kernel_localversion(d)}"
 SRC_URI = " \
     git://github.com/qualcomm-linux/kernel.git;${SRCBRANCH};protocol=https \
     file://0001-tools-use-basename-to-identify-file-in-gen-mach-type.patch \
+    file://dbg-patches/0001-DNM-clk-qcom-Add-support-for-Clock-Debug-for-QCOM-dr.patch \
+    file://dbg-patches/0002-DNM-interconnect-qcom-add-debug-support.patch \
 "
 
 # Additional kernel configs.

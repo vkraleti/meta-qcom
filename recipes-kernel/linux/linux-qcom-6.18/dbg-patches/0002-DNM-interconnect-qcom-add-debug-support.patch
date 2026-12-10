@@ -1,0 +1,289 @@
+From 5ad8551b20ddb3e5fd22de1b273bd3b8beb784b0 Mon Sep 17 00:00:00 2001
+From: Viswanath Kraleti <viswanath.kraleti@oss.qualcomm.com>
+Date: Tue, 1 Dec 2026 15:26:07 +0530
+Subject: [PATCH] DNM: interconnect: qcom: add debug support
+
+Add a QCOM interconnect debug driver that can print all enabled
+interconnect votes when entering suspend, and register the RPM based
+NoC providers with it.
+
+Upstream-Status: Inappropriate [debug only]
+Signed-off-by: Viswanath Kraleti <viswanath.kraleti@oss.qualcomm.com>
+---
+ arch/arm64/configs/defconfig          |   1 +
+ drivers/interconnect/qcom/Kconfig     |   9 ++
+ drivers/interconnect/qcom/Makefile    |   1 +
+ drivers/interconnect/qcom/icc-debug.c | 176 ++++++++++++++++++++++++++
+ drivers/interconnect/qcom/icc-debug.h |  12 ++
+ drivers/interconnect/qcom/icc-rpm.c   |   5 +
+ 6 files changed, 204 insertions(+)
+ create mode 100644 drivers/interconnect/qcom/icc-debug.c
+ create mode 100644 drivers/interconnect/qcom/icc-debug.h
+
+diff --git a/arch/arm64/configs/defconfig b/arch/arm64/configs/defconfig
+index 175286d98664..536c0bb658dc 100644
+--- a/arch/arm64/configs/defconfig
++++ b/arch/arm64/configs/defconfig
+@@ -1786,6 +1786,7 @@ CONFIG_INTERCONNECT_IMX8MN=m
+ CONFIG_INTERCONNECT_IMX8MQ=m
+ CONFIG_INTERCONNECT_IMX8MP=y
+ CONFIG_INTERCONNECT_QCOM=y
++CONFIG_INTERCONNECT_QCOM_DEBUG=y
+ CONFIG_INTERCONNECT_QCOM_GLYMUR=y
+ CONFIG_INTERCONNECT_QCOM_KAANAPALI=y
+ CONFIG_INTERCONNECT_QCOM_MSM8916=m
+diff --git a/drivers/interconnect/qcom/Kconfig b/drivers/interconnect/qcom/Kconfig
+index 7d2bbfe44b3b..3d3ccac5d5bb 100644
+--- a/drivers/interconnect/qcom/Kconfig
++++ b/drivers/interconnect/qcom/Kconfig
+@@ -394,3 +394,12 @@ config INTERCONNECT_QCOM_X1E80100
+ 
+ config INTERCONNECT_QCOM_SMD_RPM
+ 	tristate
++
++config INTERCONNECT_QCOM_DEBUG
++        tristate "QCOM-specific interconnect debug features"
++        depends on INTERCONNECT_QCOM
++        help
++          This driver provides debug features specific to
++          Qualcomm Technologies, Inc. interconnect drivers. These features
++          include optionally printing all enabled interconnect votes when
++          entering suspend.
+diff --git a/drivers/interconnect/qcom/Makefile b/drivers/interconnect/qcom/Makefile
+index 52540dfbc348..3d049647c747 100644
+--- a/drivers/interconnect/qcom/Makefile
++++ b/drivers/interconnect/qcom/Makefile
+@@ -92,3 +92,4 @@ obj-$(CONFIG_INTERCONNECT_QCOM_SM8650) += qnoc-sm8650.o
+ obj-$(CONFIG_INTERCONNECT_QCOM_SM8750) += qnoc-sm8750.o
+ obj-$(CONFIG_INTERCONNECT_QCOM_X1E80100) += qnoc-x1e80100.o
+ obj-$(CONFIG_INTERCONNECT_QCOM_SMD_RPM) += icc-smd-rpm.o
++obj-$(CONFIG_INTERCONNECT_QCOM_DEBUG) += icc-debug.o
+diff --git a/drivers/interconnect/qcom/icc-debug.c b/drivers/interconnect/qcom/icc-debug.c
+new file mode 100644
+index 000000000000..d08bacb65bf6
+--- /dev/null
++++ b/drivers/interconnect/qcom/icc-debug.c
+@@ -0,0 +1,176 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright (c) 2021, The Linux Foundation. All rights reserved. */
++
++#include <linux/debugfs.h>
++#include <linux/device.h>
++#include <linux/interconnect-provider.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/slab.h>
++#include <trace/events/power.h>
++#include "icc-debug.h"
++
++#include "../internal.h"
++
++static LIST_HEAD(icc_providers);
++static DEFINE_MUTEX(debug_lock);
++static struct dentry *dentry_suspend;
++static bool debug_suspend;
++
++struct qcom_icc_debug_provider {
++	struct list_head list;
++	struct icc_provider *provider;
++};
++
++static int icc_print_enabled(void)
++{
++	struct qcom_icc_debug_provider *dp;
++	struct icc_provider *provider;
++	struct icc_node *n;
++	struct icc_req *r;
++	u32 avg_bw, peak_bw;
++
++	pr_info(" node                                  tag          avg         peak\n");
++	pr_info("--------------------------------------------------------------------\n");
++
++	list_for_each_entry(dp, &icc_providers, list) {
++		provider = dp->provider;
++
++		list_for_each_entry(n, &provider->nodes, node_list) {
++			if (!n->avg_bw && !n->peak_bw)
++				continue;
++
++			pr_info("%-42s %12u %12u\n",
++				n->name, n->avg_bw, n->peak_bw);
++
++			hlist_for_each_entry(r, &n->req_list, req_node) {
++				if (!r->dev)
++					continue;
++
++				if (r->enabled) {
++					avg_bw = r->avg_bw;
++					peak_bw = r->peak_bw;
++				} else {
++					avg_bw = 0;
++					peak_bw = 0;
++				}
++
++				if (avg_bw || peak_bw)
++					pr_info("  %-27s %12u %12u %12u\n",
++						dev_name(r->dev), r->tag, avg_bw, peak_bw);
++			}
++		}
++	}
++
++	return 0;
++}
++
++static int icc_debug_suspend_get(void *data, u64 *val)
++{
++	*val = debug_suspend;
++
++	return 0;
++}
++
++static void icc_debug_suspend_trace_probe(void *unused, const char *action,
++					  int val, bool start)
++{
++	if (start && val > 0 && !strcmp("machine_suspend", action)) {
++		pr_info("Enabled interconnect votes:\n");
++		icc_print_enabled();
++	}
++}
++
++static int icc_debug_suspend_set(void *data, u64 val)
++{
++	int ret;
++
++	val = !!val;
++	if (val == debug_suspend)
++		return 0;
++
++	if (val)
++		ret = register_trace_suspend_resume(icc_debug_suspend_trace_probe, NULL);
++	else
++		ret = unregister_trace_suspend_resume(icc_debug_suspend_trace_probe, NULL);
++
++	if (ret) {
++		pr_err("%s: Failed to %sregister suspend trace callback, ret=%d\n",
++		       __func__, val ? "" : "un", ret);
++		return ret;
++	}
++
++	debug_suspend = val;
++
++	return 0;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(icc_debug_suspend_fops, icc_debug_suspend_get,
++			 icc_debug_suspend_set, "%llu\n");
++
++int qcom_icc_debug_register(struct icc_provider *provider)
++{
++	struct qcom_icc_debug_provider *dp;
++
++	dp = kzalloc(sizeof(*dp), GFP_KERNEL);
++	if (!dp)
++		return -ENOMEM;
++
++	dp->provider = provider;
++
++	mutex_lock(&debug_lock);
++	list_add_tail(&dp->list, &icc_providers);
++	mutex_unlock(&debug_lock);
++
++	return 0;
++}
++EXPORT_SYMBOL(qcom_icc_debug_register);
++
++int qcom_icc_debug_unregister(struct icc_provider *provider)
++{
++	struct qcom_icc_debug_provider *dp, *temp;
++
++	mutex_lock(&debug_lock);
++
++	list_for_each_entry_safe(dp, temp, &icc_providers, list) {
++		if (dp->provider == provider) {
++			list_del(&dp->list);
++			kfree(dp);
++		}
++	}
++
++	mutex_unlock(&debug_lock);
++
++	return 0;
++}
++EXPORT_SYMBOL(qcom_icc_debug_unregister);
++
++static int __init qcom_icc_debug_init(void)
++{
++	static struct dentry *dir;
++	int ret;
++
++	dir = debugfs_lookup("interconnect", NULL);
++	if (IS_ERR_OR_NULL(dir)) {
++		ret = PTR_ERR(dir);
++		pr_err("%s: unable to find root interconnect debugfs directory, ret=%d\n",
++		       __func__, ret);
++		return 0;
++	}
++
++	dentry_suspend = debugfs_create_file_unsafe("debug_suspend",
++						    0644, dir, NULL,
++						    &icc_debug_suspend_fops);
++	return 0;
++}
++module_init(qcom_icc_debug_init);
++
++static void __exit qcom_icc_debug_exit(void)
++{
++	debugfs_remove(dentry_suspend);
++	if (debug_suspend)
++		unregister_trace_suspend_resume(icc_debug_suspend_trace_probe, NULL);
++}
++module_exit(qcom_icc_debug_exit);
++
++MODULE_DESCRIPTION("QCOM ICC debug library");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/interconnect/qcom/icc-debug.h b/drivers/interconnect/qcom/icc-debug.h
+new file mode 100644
+index 000000000000..d747854749c0
+--- /dev/null
++++ b/drivers/interconnect/qcom/icc-debug.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Copyright (c) 2021, The Linux Foundation. All rights reserved. */
++
++#ifndef __QCOM_ICC_DEBUG_H__
++#define __QCOM_ICC_DEBUG_H__
++
++#include <linux/interconnect-provider.h>
++
++int qcom_icc_debug_register(struct icc_provider *provider);
++int qcom_icc_debug_unregister(struct icc_provider *provider);
++
++#endif
+diff --git a/drivers/interconnect/qcom/icc-rpm.c b/drivers/interconnect/qcom/icc-rpm.c
+index ea1042d38128..2ebfafa1345b 100644
+--- a/drivers/interconnect/qcom/icc-rpm.c
++++ b/drivers/interconnect/qcom/icc-rpm.c
+@@ -15,6 +15,7 @@
+ 
+ #include "icc-common.h"
+ #include "icc-rpm.h"
++#include "icc-debug.h"
+ 
+ /* QNOC QoS */
+ #define QNOC_QOS_MCTL_LOWn_ADDR(n)	(0x8 + (n * 0x1000))
+@@ -614,6 +615,8 @@ int qnoc_probe(struct platform_device *pdev)
+ 			goto err_deregister_provider;
+ 	}
+ 
++	qcom_icc_debug_register(provider);
++
+ 	return 0;
+ 
+ err_deregister_provider:
+@@ -634,5 +637,7 @@ void qnoc_remove(struct platform_device *pdev)
+ 	icc_provider_deregister(&qp->provider);
+ 	icc_nodes_remove(&qp->provider);
+ 	clk_disable_unprepare(qp->bus_clk);
++
++	qcom_icc_debug_unregister(&qp->provider);
+ }
+ EXPORT_SYMBOL(qnoc_remove);
