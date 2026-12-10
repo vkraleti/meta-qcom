@@ -12,7 +12,7 @@ SRCREV_optee = "e7510c9199ebbb8d2949204f57c0f8103f688129"
 EXTRA_OEMAKE:append = " CFG_PKCS11_TA=y"
 
 # Copy of do_deploy from meta-arm until we get it fixed to support configurable deploy dir
-OPTEE_DEPLOY ?= "optee"
+OPTEE_DEPLOY ?= "${BPN}"
 do_deploy() {
     install -d ${DEPLOYDIR}/${MLPREFIX}${OPTEE_DEPLOY}
     install -m 644 ${D}${nonarch_base_libdir}/firmware/* ${DEPLOYDIR}/${MLPREFIX}${OPTEE_DEPLOY}
