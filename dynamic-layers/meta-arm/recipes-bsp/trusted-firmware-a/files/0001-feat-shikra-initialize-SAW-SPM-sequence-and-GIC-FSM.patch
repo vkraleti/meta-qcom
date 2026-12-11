@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dinesh Choudhary <idinesh@qti.qualcomm.com>
+Date: Fri, 11 Dec 2026 20:07:33 +0530
+Subject: [PATCH] feat(shikra): initialize SAW SPM sequence and GIC FSM
+
+Upstream-Status: Submitted [https://github.com/qualcomm-linux/trusted-firmware-a/pull/157]
+Signed-off-by: Viswanath Kraleti <viswanath.kraleti@oss.qualcomm.com>
+---
+ drivers/qti/pcu/pcu.mk            |  4 ++-
+ drivers/qti/pcu/shikra/gic-fsm.c  | 22 ++++++++++++
+ drivers/qti/pcu/shikra/pcu_hwio.h |  9 +++++
+ drivers/qti/pcu/shikra/pcu_init.c |  2 ++
+ drivers/qti/pcu/shikra/saw-spm.c  | 57 +++++++++++++++++++++++++++++++
+ include/drivers/qti/pcu/pcu.h     |  4 +++
+ 6 files changed, 97 insertions(+), 1 deletion(-)
+ create mode 100644 drivers/qti/pcu/shikra/gic-fsm.c
+ create mode 100644 drivers/qti/pcu/shikra/saw-spm.c
+
+diff --git a/drivers/qti/pcu/pcu.mk b/drivers/qti/pcu/pcu.mk
+index 33cd304fb..f263ecfb8 100644
+--- a/drivers/qti/pcu/pcu.mk
++++ b/drivers/qti/pcu/pcu.mk
+@@ -12,4 +12,6 @@ PLAT_INCLUDES += \
+ 	-Iinclude/drivers/qti/pcu
+ 
+ BL31_SOURCES += \
+-	$(PCU_DRV_PATH)/$(CHIPSET)/pcu_init.c
++	$(PCU_DRV_PATH)/$(CHIPSET)/pcu_init.c \
++	$(PCU_DRV_PATH)/$(CHIPSET)/saw-spm.c \
++	$(PCU_DRV_PATH)/$(CHIPSET)/gic-fsm.c
+diff --git a/drivers/qti/pcu/shikra/gic-fsm.c b/drivers/qti/pcu/shikra/gic-fsm.c
+new file mode 100644
+index 000000000..e12fc8fa4
+--- /dev/null
++++ b/drivers/qti/pcu/shikra/gic-fsm.c
+@@ -0,0 +1,22 @@
++/*
++ * Copyright (c) 2026, Qualcomm Technologies, Inc. and/or its subsidiaries.
++ *
++ * SPDX-License-Identifier: BSD-3-Clause
++ */
++
++#include <stdint.h>
++
++#include <drivers/qti/pcu/pcu.h>
++#include <lib/mmio.h>
++
++#include "pcu_hwio.h"
++
++/* Configure the GIC sleep handshake FSM used for the VddMin transition. */
++void gic_fsm_init(void)
++{
++	/* Disable the FSM interface while updating its thresholds. */
++	mmio_write_32(APSS_GICSLP_CTRL, 0x7cU);
++	mmio_write_32(APSS_GICSLP_CNTR1, 0x60006U);
++	mmio_write_32(APSS_GICSLP_CNTR2, 0x60fffU);
++	mmio_write_32(APSS_GICSLP_CTRL, 0x78U);
++}
+diff --git a/drivers/qti/pcu/shikra/pcu_hwio.h b/drivers/qti/pcu/shikra/pcu_hwio.h
+index 93c468cc5..5750d3f07 100644
+--- a/drivers/qti/pcu/shikra/pcu_hwio.h
++++ b/drivers/qti/pcu/shikra/pcu_hwio.h
+@@ -29,6 +29,15 @@
+ #define L3_SEQ_CTL			(APSS_CL_IPM_BASE + 0x24U)
+ #define L3_SEQ_LPM_COUNTER_CFG		(APSS_CL_IPM_BASE + 0x98U)
+ 
++/* GIC sleep handshake FSM controls in the cluster IPM block. */
++#define APSS_GICSLP_CTRL		(APSS_CL_IPM_BASE + 0x1f0U)
++#define APSS_GICSLP_CNTR1		(APSS_CL_IPM_BASE + 0x1f4U)
++#define APSS_GICSLP_CNTR2		(APSS_CL_IPM_BASE + 0x1f8U)
++
++/* Silver APC0 SAW SPM sequence memory. */
++#define SAW_SPM_SEQ_MEM_BASE		(QTI_APSS_HM_BASE + 0x00900400U)
++#define SAW_SPM_SEQ_MEM_WORD_COUNT	8U
++
+ /* Shared CPU+L3 opcode/residency-counter memory. */
+ #define APSS_SEQ_MEM_BASE		(QTI_APSS_HM_BASE + 0x008c0000U)
+ #define APSS_SEQ_COMMON_INSTR_n(n)	(APSS_SEQ_MEM_BASE + (0x4U * (n)))
+diff --git a/drivers/qti/pcu/shikra/pcu_init.c b/drivers/qti/pcu/shikra/pcu_init.c
+index d35028809..59e5c6f58 100644
+--- a/drivers/qti/pcu/shikra/pcu_init.c
++++ b/drivers/qti/pcu/shikra/pcu_init.c
+@@ -210,6 +210,8 @@ static void pcu_program_lpm_counters(void)
+ 
+ void pcu_sequencer_init(void)
+ {
++	saw_spm_sequence_init();
++	gic_fsm_init();
+ 	pcu_load_cpu_l3_sequences();
+ 	pcu_load_rimps_sequences();
+ 	pcu_program_lpm_counters();
+diff --git a/drivers/qti/pcu/shikra/saw-spm.c b/drivers/qti/pcu/shikra/saw-spm.c
+new file mode 100644
+index 000000000..3e3ae2cf6
+--- /dev/null
++++ b/drivers/qti/pcu/shikra/saw-spm.c
+@@ -0,0 +1,57 @@
++/*
++ * Copyright (c) 2026, Qualcomm Technologies, Inc. and/or its subsidiaries.
++ *
++ * SPDX-License-Identifier: BSD-3-Clause
++ */
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include <drivers/qti/pcu/pcu.h>
++#include <lib/mmio.h>
++
++#include "pcu_hwio.h"
++
++#define SAW_SPM_CMDS_PER_WORD	4U
++
++/* APC0 power-collapse sequence, matching the Shikra PCU configuration. */
++static const uint8_t apc0_spm_sequence[] = {
++	0x42U, /* De-assert AUX clock on request. */
++	0x52U, /* De-assert AHB clock on request. */
++	0x11U, /* PMIC_DATA_1: PMIC voltage shutdown. */
++	0x04U, /* Assert l3_apc_rail_dn_ack. */
++	0x07U, /* Sleep with RPM handshake. */
++	0x01U, /* PMIC_DATA_0: PMIC voltage on. */
++	0x42U, /* Assert AUX clock on request. */
++	0x52U, /* Assert AHB clock on request. */
++	0x04U, /* De-assert l3_apc_rail_dn_ack. */
++	0x0fU, /* End of program. */
++};
++
++void saw_spm_sequence_init(void)
++{
++	size_t i;
++
++	/* Clear the full sequencer memory before loading the program. */
++	for (i = 0U; i < SAW_SPM_SEQ_MEM_WORD_COUNT; i++) {
++		mmio_write_32(SAW_SPM_SEQ_MEM_BASE + (uint32_t)(4U * i), 0U);
++	}
++
++	/* Pack four byte-sized opcodes into each 32-bit sequencer word. */
++	for (i = 0U; i < sizeof(apc0_spm_sequence);
++	     i += SAW_SPM_CMDS_PER_WORD) {
++		uint32_t word = 0U;
++		size_t byte_idx;
++
++		for (byte_idx = 0U; byte_idx < SAW_SPM_CMDS_PER_WORD;
++		     byte_idx++) {
++			if ((i + byte_idx) < sizeof(apc0_spm_sequence)) {
++				word |= (uint32_t)apc0_spm_sequence[i + byte_idx] <<
++					(8U * byte_idx);
++			}
++		}
++
++		mmio_write_32(SAW_SPM_SEQ_MEM_BASE +
++			      (uint32_t)(4U * (i / SAW_SPM_CMDS_PER_WORD)), word);
++	}
++}
+diff --git a/include/drivers/qti/pcu/pcu.h b/include/drivers/qti/pcu/pcu.h
+index c054b2bdf..985f73caf 100644
+--- a/include/drivers/qti/pcu/pcu.h
++++ b/include/drivers/qti/pcu/pcu.h
+@@ -24,6 +24,10 @@
+  */
+ void pcu_sequencer_init(void);
+ 
++/* Initialize the Shikra SAW SPM sequence and GIC sleep handshake FSM. */
++void saw_spm_sequence_init(void);
++void gic_fsm_init(void);
++
+ /* Select a core's PCU low-power mode, or PCU_PWR_IDX_RUN to disable. */
+ void pcu_cpu_select_mode(unsigned int core_pos, int pwr_idx);
+ 

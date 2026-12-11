@@ -11,3 +11,5 @@ TFA_SPMD_SPM_AT_SEL2 = "0"
 EXTRA_OEMAKE += "SPMC_AT_EL3=1"
 TFA_BUILD_TARGET:append = " dtbs"
 TFA_INSTALL_TARGET:append = " shikra_tos_fw_manifest"
+
+SRC_URI += "file://0001-feat-shikra-initialize-SAW-SPM-sequence-and-GIC-FSM.patch"
