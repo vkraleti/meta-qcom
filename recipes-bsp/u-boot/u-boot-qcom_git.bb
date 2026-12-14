@@ -215,6 +215,11 @@ uboot_deploy_config:append() {
         if [ -f ${B}/${builddir}/u-boot-spl.mbn ]; then
             install -m 0644 ${B}/${builddir}/u-boot-spl.mbn ${DEPLOYDIR}/u-boot-spl-${type}.mbn
         fi
+        # U-Boot proper images of the FIT, for assembling it by hand
+        install -m 0644 ${B}/${builddir}/${UBOOT_NODTB_BINARY} ${DEPLOYDIR}/u-boot-nodtb-${type}.bin
+        install -m 0644 ${B}/${builddir}/${UBOOT_DTB_BINARY} ${DEPLOYDIR}/u-boot-${type}.dtb
+        ln -sf u-boot-nodtb-${type}.bin ${DEPLOYDIR}/u-boot-nodtb.bin
+        ln -sf u-boot-${type}.dtb ${DEPLOYDIR}/u-boot.dtb
     elif [ -f ${B}/${builddir}/u-boot.mbn ]; then
         install -m 0644 ${B}/${builddir}/u-boot.mbn ${DEPLOYDIR}/u-boot-${type}.mbn
     fi
