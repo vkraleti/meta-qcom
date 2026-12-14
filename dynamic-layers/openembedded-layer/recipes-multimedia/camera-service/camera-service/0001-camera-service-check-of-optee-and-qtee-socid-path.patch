@@ -8,6 +8,7 @@ Subject: [PATCH] camera-service: check of optee and qtee socid path
 - Under OP-TEE, soc0/soc_id instead reports an ARM JEP106 string,
   so reads the numeric Qualcomm ID from soc1/soc_id
 
+Upstream-Status: Pending
 Change-Id: I506d2716be32b5394a4ebe3762d5f1190a9da04b
 Signed-off-by: Jai Shiv <jshiv@qti.qualcomm.com>
 ---
